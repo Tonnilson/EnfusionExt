@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <InterceptARNoticeFile Include="$(MSBuildThisFileDirectory)LICENSE.md;$(MSBuildThisFileDirectory)NOTICE.md" />
+  </ItemGroup>
+  <Target Name="CopyInterceptARNotices" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Copy SourceFiles="@(InterceptARNoticeFile)"
+          DestinationFolder="$(TargetDir)licenses\$(MSBuildProjectName)"
+          SkipUnchangedFiles="true" />
+  </Target>
+</Project>

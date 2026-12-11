@@ -1,0 +1,31 @@
+﻿
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.14.36212.18
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "RpcLogger", "RpcLogger.vcxproj", "{8415B708-4543-44DC-B07C-83F631A07ECD}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Debug|x86 = Debug|x86
+		Release|x64 = Release|x64
+		Release|x86 = Release|x86
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{8415B708-4543-44DC-B07C-83F631A07ECD}.Debug|x64.ActiveCfg = Debug|x64
+		{8415B708-4543-44DC-B07C-83F631A07ECD}.Debug|x64.Build.0 = Debug|x64
+		{8415B708-4543-44DC-B07C-83F631A07ECD}.Debug|x86.ActiveCfg = Debug|Win32
+		{8415B708-4543-44DC-B07C-83F631A07ECD}.Debug|x86.Build.0 = Debug|Win32
+		{8415B708-4543-44DC-B07C-83F631A07ECD}.Release|x64.ActiveCfg = Release|x64
+		{8415B708-4543-44DC-B07C-83F631A07ECD}.Release|x64.Build.0 = Release|x64
+		{8415B708-4543-44DC-B07C-83F631A07ECD}.Release|x86.ActiveCfg = Release|Win32
+		{8415B708-4543-44DC-B07C-83F631A07ECD}.Release|x86.Build.0 = Release|Win32
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+	GlobalSection(ExtensibilityGlobals) = postSolution
+		SolutionGuid = {FDD051F1-4D45-4B0F-882A-A47E711A9BF5}
+	EndGlobalSection
+EndGlobal

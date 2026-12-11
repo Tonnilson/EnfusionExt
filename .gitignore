@@ -1,0 +1,29 @@
+# Visual Studio user settings and IntelliSense caches
+.vs/
+*.suo
+*.vcxproj.user
+*.VC.db
+*.VC.db-*
+*.VC.opendb
+ipch/
+
+# Solution outputs and MSBuild intermediate directories
+/Bin/
+/EnfusionExt/Bin/
+[Oo]bj/
+[Dd]ebug/
+[Rr]elease/
+
+# MSVC compiler and linker intermediates
+*.obj
+*.pch
+*.ipch
+*.pdb
+*.idb
+*.ilk
+*.exp
+*.tlog
+*.lastbuildstate
+
+# vcpkg manifest installation
+/vcpkg_installed/

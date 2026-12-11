@@ -1,0 +1,8 @@
+{
+  "dependencies": [
+    "detours",
+    "ms-gsl",
+    "simdjson",
+    "wil"
+  ]
+}
