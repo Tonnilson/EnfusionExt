@@ -4,6 +4,7 @@ EnfusionExt is a Windows x64 native plugin loader for Arma Reforger Dedicated Se
 
 > **Server/Workbench only** Do not install or use EnfusionExt with the normal Arma Reforger game client. Running it in a BattlEye-enabled client could put your account at risk of a ban. Use it only with the Dedicated Server or Enfusion Workbench. [BattlEye FAQ](https://www.battleye.com/support/faq/)
 
+## Disclaimer
 EnfusionExt is an independent project and is not affiliated with or endorsed by Bohemia Interactive. While crash dumps generate expect no help from Bohemia Interactive while EnfusionExt and associated plugins are loaded. It's recommended to turn off crash reporting for production servers and use test-servers to reproduce a crash with EnfusionExt not loaded.
 
 ## Projects
