@@ -10,7 +10,7 @@ EnfusionExt is an independent project and is not affiliated with or endorsed by 
 
 | Project | What it does |
 | --- | --- |
-| [EnfusionExt](EnfusionExt/) | Builds `dbgcore.dll`, forwards the system crash-dump exports, and loads plugins from the `plugins` folder next to the host executable. |
+| [EnfusionExt](EnfusionExt/) | Builds `dbgcore.dll`, forwards the system crash-dump exports, and loads per-process shadow copies from `plugins/loaded_plugins`. This keeps the original plugin DLLs replaceable while the host is running. |
 | [ScriptLoader](plugins/ScriptLoader/) | Binds native C++ functions to classes declared in Enforce Script. |
 | [RpcLogger](plugins/RpcLogger/) | Records incoming RPCs as JSON Lines and supports configurable ignore, block, and disconnect rules. |
 | [ScriptLoaderExample](examples/ScriptLoaderExample/ScriptLoaderExample.cpp) | Demonstrates plugin initialization and calling native C++ functions from Enforce Script. |
@@ -40,7 +40,7 @@ Open [EnfusionExt.sln](EnfusionExt.sln), select **Release | x64**, and build the
 2. Create a `plugins` folder next to that executable and copy in the plugin DLLs you want to load. The example requires ScriptLoader.
 3. Start or restart the host to load the selected plugins.
 
-At startup, the loader runs a process-specific copy of each plugin from `plugins\loaded_plugins`. This keeps the original DLLs available for replacement while the host is running. Restart the host to use updated DLLs.
+At startup, the loader copies each plugin to `plugins/loaded_plugins/<plugin>_<pid>.dll` and loads that shadow copy. It attempts to remove copies left by earlier runs while preserving copies belonging to other running instances. You can replace the original DLLs while the host is running. Restart the host to load the replacements.
 
 ## Try the ScriptLoader example
 
