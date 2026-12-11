@@ -1,5 +1,8 @@
 // dllmain.cpp : Defines the entry point for the DLL application.
 #include "pch.h"
+#include <winver.h>
+#pragma comment(lib, "version.lib")
+
 struct Plugin
 {
     wil::unique_hmodule hmodule;
@@ -231,7 +234,25 @@ static DWORD WINAPI InitliazePlugins(LPVOID)
     if (!GHostApi.FormatLogMessage)
         LogLoader(LogLevel::Warning, L"engine logger signature not found, HostApi::FormatLogMessage is null");
 
+    if (const HRSRC resInfo = FindResourceW(nullptr, MAKEINTRESOURCEW(VS_VERSION_INFO), VS_FILE_INFO)) {
+        const DWORD count = SizeofResource(nullptr, resInfo);
+        const HGLOBAL res = LoadResource(nullptr, resInfo);
+        if (count && res) {
+            const auto* begin = static_cast<const uint8_t*>(res);
+            std::vector<uint8_t> block(begin, begin + count);
+
+            VS_FIXEDFILEINFO* info = nullptr;
+            UINT length = 0;
+            if (VerQueryValueW(block.data(), L"\\", reinterpret_cast<void**>(&info), &length) && info && length == sizeof(VS_FIXEDFILEINFO) && info->dwSignature == VS_FFI_SIGNATURE)
+                GVersion = Version{ HIWORD(info->dwProductVersionMS), LOWORD(info->dwProductVersionMS), HIWORD(info->dwProductVersionLS), LOWORD(info->dwProductVersionLS) };
+        }
+    }
+
+    if (GVersion.version == 0)
+        LogLoader(LogLevel::Warning, L"cannot read the game's product version, plugins get 0.0.0.0");
+
     LoadPlugins();
+
     for (const auto& plugin : GPlugins) {
         if (!plugin.info->init)
             continue;
