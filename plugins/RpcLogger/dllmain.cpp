@@ -8,70 +8,16 @@ extern "C" __declspec(dllexport) PluginInfo GPluginInfo = {
     .priority = 1
 };
 
-static uintptr_t g_ItemRegistry, g_BackendApi, g_NetServiceRecord, g_moduleBase = NULL;
+static uintptr_t g_BackendApi = 0;
 static std::filesystem::path g_configPath;
 static uintptr_t g_Game = 0;
 static void* g_ScriptRpcVtable = nullptr;
 static int32_t g_GameSessionOffset = 0;
 static uint32_t g_IdManagerOffset = 0;
 
-static const char* TypeName(uint8_t t)
-{
-    switch (t)
-    {
-        case 1: return "Server";
-        case 2: return "Owner";
-        case 3: return "Broadcast";
-        default: return "?";
-    }
-}
-
 EngineLogFn oFormatLogMessage;
-uint64_t* (__fastcall* oRplResolveId)(uintptr_t rplId, uint32_t* outId, uintptr_t inst);
-uint64_t(__fastcall* oRplGetDescriptorTable)(uint64_t rplId);
-__int16* (__fastcall* oGetScriptRegistry)();
-__int64(__fastcall* oGetItemByEntityId)(uint64_t req, uint64_t);
 __int64(__fastcall* oRplGetRecord)(int64_t idManager, uint32_t itemId);
-__int64(__fastcall* oNetServiceGetConnection)(void* netService, void* addr, int rplIdentity);
 BackendPlayer* (__fastcall* oFindBackendPlayer)(void* backendApi, uint32_t rplIdentity);
-
-typedef const char** (__fastcall* GetName_t)(uint64_t self, uint64_t* scratch);
-
-static const char* GetRpcName(void* ctx)
-{
-    if (!ctx)
-        return "";
-
-    uintptr_t cls = *(uintptr_t*)(*(uintptr_t*)(*(uintptr_t*)ctx));
-    if (!cls)
-        return "";
-
-    unsigned idx = *(unsigned short*)(cls + 16) - 1;
-
-    uintptr_t p = *(uintptr_t*)(cls + 8);
-    if (!p)
-        return "";
-
-    uintptr_t tmp = *(uintptr_t*)p;
-    uintptr_t v17 = tmp ? tmp - 16 : 0;
-
-    if (!v17)
-        return "";
-
-    uintptr_t A = *(uintptr_t*)(v17 + 8);
-    if (!A)
-        return "";
-
-    uintptr_t B = *(uintptr_t*)(A + 104);
-    if (!B)
-        return "";
-
-    uintptr_t C = *(uintptr_t*)(B + 8ull * idx);
-    if (!C)
-        return "";
-
-    return *(const char**)(C + 72);
-}
 
 static inline const char* SafeRpcName(void* payload)
 {
@@ -84,25 +30,6 @@ static inline const char* SafeRpcName(void* payload)
 
     const char* n = *(const char**)desc;
     return n ? n : "";
-}
-
-static const char* GetItemType(uint64_t entityId)
-{
-    __int16* reg = oGetScriptRegistry();
-    if (!reg)
-        return "";
-
-    __int64 item = oGetItemByEntityId((uint64_t)reg, entityId);
-    if (!item)
-        return "";
-
-    const char* name = *(const char**)item;
-    return name ? name : "";
-}
-
-static inline uint8_t Sys_Subtype(void* payload)
-{
-    return payload ? *(uint8_t*)payload : 0xFF;
 }
 
 static const char* Item_LayoutNameByItemId(int64_t ctx, uint32_t itemId)
@@ -319,19 +246,6 @@ static char __fastcall hkRplDispatchIncomingMessage(int64_t ctx, int64_t conn, i
     return result;
 }
 
-// These are dispatchers for sending messages out to others
-__int64(__fastcall* oScriptRpcDispatch)(uintptr_t This, uint64_t entityId, uint64_t* argsCtx);
-static __int64 __fastcall hkScriptRpcDispatch(uintptr_t This, uint64_t entityId, uint64_t* argsCtx)
-{
-    return oScriptRpcDispatch(This, entityId, argsCtx);
-}
-
-__int64(__fastcall* oNativeRpcDispatch)(uintptr_t context, uintptr_t item, uint32_t rpcIndex, void* args, int flags);
-static __int64 __fastcall hkNativeRpcDispatch(uintptr_t context, uintptr_t item, uint32_t rpcIndex, void* args, int flags)
-{
-    return oNativeRpcDispatch(context, item, rpcIndex, args, flags);
-}
-
 // The crash reporter keeps the resolved logs directory for its "logs-path:" metadata line
 static EngineString FindLogsPath(pe::module* module, gsl::span<const uint8_t> code)
 {
@@ -384,6 +298,43 @@ static uint32_t FindIdManagerOffset(const uint8_t* dispatch, const uint8_t* getR
     return 0;
 }
 
+static const uint8_t* FindBackendLookupSite(HMODULE module)
+{
+    constexpr std::string_view message = "Trying to register connection of possibly unauthorized client.";
+    constexpr size_t siteToLea = 0x14;
+    constexpr size_t searchLength = 0x400;
+
+    const uintptr_t function = PatternSearch::ResolveFunction(module, { message });
+    if (!function)
+        return nullptr;
+
+    const auto regions = PatternSearch::ModuleRegions(module);
+    const auto region = std::find_if(regions.begin(), regions.end(), [function](const auto& r) {
+        return r.exec && function >= r.begin && function < r.end;
+    });
+    if (region == regions.end())
+        return nullptr;
+
+    const auto strings = PatternSearch::FindString(regions, message);
+    const gsl::span<const uint8_t> code(reinterpret_cast<const uint8_t*>(function), std::min<size_t>(region->end - function, searchLength));
+
+    // The prefix keeps the whole call site inside the function
+    const auto* reference = PatternSearch::FindRelativeReference(code, siteToLea + 3, 0, [&](const uint8_t* displacement) {
+        return displacement[-3] == 0x4C && displacement[-2] == 0x8D && displacement[-1] == 0x05
+            && std::find(strings.begin(), strings.end(), PatternSearch::ReadRelativeTarget(displacement)) != strings.end();
+    });
+    if (!reference)
+        return nullptr;
+
+    const uint8_t* site = reference - 3 - siteToLea;
+    constexpr uint8_t testResult[] = { 0x4C, 0x8B, 0xF0, 0x48, 0x85, 0xC0 };
+    if (site[0] != 0x48 || site[1] != 0x8B || site[2] != 0x0D || site[7] != 0xE8
+        || std::memcmp(site + 12, testResult, sizeof(testResult)) != 0 || site[18] != 0x75)
+        return nullptr;
+
+    return site;
+}
+
 void __cdecl init([[maybe_unused]] const Version version, const HostApi& host)
 {
     oFormatLogMessage = host.FormatLogMessage;
@@ -411,14 +362,6 @@ void __cdecl init([[maybe_unused]] const Version version, const HostApi& host)
             funcRef = 0;
         }
 
-        funcRef = PatternSearch::ResolveFunction(module, { "RpcError: Script RPC not found by function index!" });
-        if (funcRef) {
-            oGetScriptRegistry = module->rva_to<std::remove_pointer_t<decltype(oGetScriptRegistry)>>(GetAddress(funcRef + 0x6E, 1, 5) - handle);
-            oGetItemByEntityId = module->rva_to<std::remove_pointer_t<decltype(oGetItemByEntityId)>>(GetAddress(funcRef + 0x79, 1, 5) - handle);
-        }
-
-        funcRef = 0;
-
         result = PatternSearch::FindPattern(data, "48 89 5C 24 ?? 4C 89 4C 24 ?? 4C 89 44 24 ?? 48 89 54 24 ?? 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 ?? 48 81 EC ?? ?? ?? ?? 48 8B DA 4C 8B E9 48 85 D2 0F 84 ?? ?? ?? ?? 0F B6 02 84 C0 0F 84 ?? ?? ?? ?? 3C 23");
         if (result) {
             oDispatchRconCommand = module->rva_to<std::remove_pointer_t<decltype(oDispatchRconCommand)>>((uintptr_t)result - handle);
@@ -432,16 +375,10 @@ void __cdecl init([[maybe_unused]] const Version version, const HostApi& host)
             DetourAttach(&(PVOID&)oRplDispatchIncomingMessage, &hkRplDispatchIncomingMessage);
         }
 
-        result = PatternSearch::FindPattern(data, "48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 44 88 64 24");
-        if (result) {
-            g_NetServiceRecord = GetAddress((uintptr_t)result, 3, 7);
-            oNetServiceGetConnection = module->rva_to<std::remove_pointer_t<decltype(oNetServiceGetConnection)>>(GetAddress((uintptr_t)result + 0x7, 1, 5) - handle);
-        }
-
-        result = PatternSearch::FindPattern(data, "48 8B 0D ?? ?? ?? ?? E8 ?? ?? ?? ?? 4C 8B F0 48 85 C0 75 ?? 4C 8D 05");
-        if (result) {
-            g_BackendApi = GetAddress((uintptr_t)result, 3, 7);
-            oFindBackendPlayer = module->rva_to<std::remove_pointer_t<decltype(oFindBackendPlayer)>>(GetAddress((uintptr_t)result + 0x7, 1, 5) - handle);
+        // mov rcx, [BackendApi]; call BackendApi_FindPlayer
+        if (const uint8_t* site = FindBackendLookupSite(module)) {
+            g_BackendApi = GetAddress((uintptr_t)site, 3, 7);
+            oFindBackendPlayer = module->rva_to<std::remove_pointer_t<decltype(oFindBackendPlayer)>>(GetAddress((uintptr_t)site + 0x7, 1, 5) - handle);
         }
 
         result = PatternSearch::FindPattern(data, "48 8D 05 ?? ?? ?? ?? 48 89 07 48 8B 43 38 48 89 87 A8 00 00 00 8B 43 40");

@@ -73,11 +73,6 @@ public:
         worker_ = std::thread([this] { Run(); });
     }
 
-    const std::filesystem::path& GetLogPath() const
-    {
-        return logPath_;
-    }
-
     // Local time with milliseconds, e.g. 2026-10-14T17:00:34.123
     static void Timestamp(char (&buf)[32])
     {

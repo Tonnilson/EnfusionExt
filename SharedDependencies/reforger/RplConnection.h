@@ -157,7 +157,7 @@ constexpr uint32_t MakeKickCode(KickCauseGroup group, uint16_t reason)
     return (static_cast<uint32_t>(group) << 16) | reason;
 }
 
-// What 1.9.0 onwards queues per connection change, older builds pass the same three values as separate ints
+// What the engine queues per connection change (1.9.0 onwards)
 struct ConnectionEvent
 {
     int32_t type;           // 0 = connected, 1 = disconnected or timed out
