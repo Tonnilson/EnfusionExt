@@ -111,6 +111,8 @@ The [ScriptLoader example](examples/ScriptLoaderExample/ScriptLoaderExample.cpp)
 
 RpcLogger writes `rpcIncomingMessages.jsonl` and `vulnerableRpcs.jsonl` in the session log directory. It reads its rules from `plugins/RpcLogger.json` next to the host executable. Copy the [example RpcLogger.json](plugins/RpcLogger/RpcLogger.json) into that folder to use the supplied rules. The configuration accepts `ignoreFunctionNames` and `vulnerableFunctions`. See [RpcConfig.h](plugins/RpcLogger/RpcConfig.h) for the supported fields.
 
+One thing of note: Rpc_RequestSpawnItem and Rpc_RequestDeleteItem are set to only log not block/kick, in my environment (custom non-conflict scenario) these were never called by legitimate actors so for your setup log for a few days, if you don't have logs generated for those then I recommend turning on both blocking and kicking for them. These are NATIVE rpc's that are not callable via script in normal circumstances.
+
 ## Write a plugin
 
 Include [pluginsdk.h](SharedDependencies/pluginsdk.h) and export a `GPluginInfo` with your initialization callback. The current SDK is **1.1**. The loader loads all compatible plugins before calling their initializers in descending priority order.
