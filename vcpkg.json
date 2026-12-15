@@ -1,8 +1,18 @@
 {
   "dependencies": [
-    "detours",
+    {
+      "name": "detours",
+      "platform": "windows"
+    },
     "ms-gsl",
+    {
+      "name": "safetyhook",
+      "platform": "linux"
+    },
     "simdjson",
-    "wil"
+    {
+      "name": "wil",
+      "platform": "windows"
+    }
   ]
 }

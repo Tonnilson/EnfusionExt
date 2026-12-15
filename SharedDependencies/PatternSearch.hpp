@@ -1,7 +1,11 @@
 #pragma once
 
-#include <pe/module.h>
+#include <image.h>
+#ifdef _WIN32
 #include <Windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +16,7 @@
 #include <string_view>
 #include <vector>
 
-#ifndef UNW_FLAG_CHAININFO
+#if defined(_WIN32) && !defined(UNW_FLAG_CHAININFO)
 #define UNW_FLAG_CHAININFO 0x4
 #endif
 
@@ -160,10 +164,18 @@ namespace PatternSearch {
         bool      exec;
     };
 
-    inline std::vector<Region> ModuleRegions(HMODULE mod)
+    inline std::vector<Region> ModuleRegions(const image::module* mod)
     {
         std::vector<Region> out;
-        auto base = reinterpret_cast<uintptr_t>(mod);
+        if (!mod)
+            return out;
+#ifndef _WIN32
+        for (const auto& segment : mod->segments())
+            out.push_back({ segment.begin(), segment.end(), segment.executable() });
+
+        return out;
+#else
+        auto base = mod->handle();
         MEMORY_BASIC_INFORMATION mbi{};
         for (uintptr_t p = base;
             VirtualQuery(reinterpret_cast<void*>(p), &mbi, sizeof(mbi)) == sizeof(mbi) &&
@@ -188,12 +200,13 @@ namespace PatternSearch {
         }
 
         return out;
+#endif
     }
 
-    inline const uint8_t* FindStringInDataSections(const pe::module& module, std::string_view bytes)
+    inline const uint8_t* FindStringInDataSections(const image::module& module, std::string_view bytes)
     {
         for (const auto& section : module.segments()) {
-            if (section.Characteristics & IMAGE_SCN_CNT_CODE)
+            if (section.contains_code())
                 continue;
 
             if (const auto* match = FindBytes(section.as_bytes(), bytes))
@@ -209,6 +222,24 @@ namespace PatternSearch {
         int32_t offset;
         std::memcpy(&offset, displacement, sizeof(offset));
         return reinterpret_cast<uintptr_t>(displacement + sizeof(offset)) + offset;
+    }
+
+    // Address the operand at operand refers to, or 0. operand[-1] is the byte in front of it:
+    //  - a ModRM byte with mod 00 and r/m 101: [rip + disp32], as in lea/mov reg, [rip + X]
+    //  - on Linux, the opcode of mov r32, imm32 (B8+r): an absolute address. Non-PIE executables such as
+    //    the Linux server load string addresses this way; Windows images sit above 4 GiB so it never applies.
+    inline uintptr_t OperandTarget(const uint8_t* operand)
+    {
+        if ((operand[-1] & 0xC7) == 0x05)
+            return ReadRelativeTarget(operand);
+#ifndef _WIN32
+        if ((operand[-1] & 0xF8) == 0xB8) {
+            uint32_t address;
+            std::memcpy(&address, operand, sizeof(address));
+            return address;
+        }
+#endif
+        return 0;
     }
 
     inline uintptr_t ResolveRelativeCall(const uint8_t* opcode)
@@ -233,7 +264,7 @@ namespace PatternSearch {
         return nullptr;
     }
 
-    inline const uint8_t* ResolveCallAfterString(const pe::module& module, gsl::span<const uint8_t> code, std::string_view bytes, size_t callOffset)
+    inline const uint8_t* ResolveCallAfterString(const image::module& module, gsl::span<const uint8_t> code, std::string_view bytes, size_t callOffset)
     {
         const auto* string = FindStringInDataSections(module, bytes);
         if (!string || callOffset < sizeof(int32_t) || callOffset >= code.size())
@@ -266,6 +297,7 @@ namespace PatternSearch {
         return hits;
     }
 
+#ifdef _WIN32
     inline PRUNTIME_FUNCTION PrimaryEntry(PRUNTIME_FUNCTION rf, DWORD64 imageBase)
     {
         for (int guard = 0; guard < 32; ++guard) {
@@ -280,6 +312,7 @@ namespace PatternSearch {
 
         return rf;
     }
+#endif
 
     inline uintptr_t StartByPadding(uintptr_t ea, uintptr_t regionBegin, size_t maxBack = 0x20000)
     {
@@ -296,9 +329,21 @@ namespace PatternSearch {
 
     inline uintptr_t FunctionStart(uintptr_t ea, const Region& code)
     {
+#ifdef _WIN32
         DWORD64 imageBase = 0;
         if (auto rf = RtlLookupFunctionEntry(ea, &imageBase, nullptr))
             return static_cast<uintptr_t>(imageBase + PrimaryEntry(rf, imageBase)->BeginAddress);
+#else
+        // The unwinder's FDE lookup gives the start of the function that contains ea, the
+        // counterpart of RtlLookupFunctionEntry. Looked up at runtime so no unwind header is needed.
+        struct EhBases { void* tbase; void* dbase; void* func; };
+        using FindFdeFn = const void* (*)(void* pc, EhBases* bases);
+        static const auto findFde = reinterpret_cast<FindFdeFn>(dlsym(RTLD_DEFAULT, "_Unwind_Find_FDE"));
+
+        EhBases bases{};
+        if (findFde && findFde(reinterpret_cast<void*>(ea), &bases) && bases.func)
+            return reinterpret_cast<uintptr_t>(bases.func);
+#endif
 
         return StartByPadding(ea, code.begin);
     }
@@ -322,10 +367,10 @@ namespace PatternSearch {
 
             const gsl::span<const uint8_t> code(reinterpret_cast<const uint8_t*>(r.begin), r.end - r.begin);
             FindRelativeReference(code, 1, 0, [&](const uint8_t* displacement) {
-                if ((displacement[-1] & 0xC7) != 0x05)
+                const uintptr_t target = OperandTarget(displacement);
+                if (!target)
                     return false;
 
-                const uintptr_t target = ReadRelativeTarget(displacement);
                 for (const auto& t : targets) {
                     if (t.addr - target <= 4) {
                         if (const auto function = FunctionStart(reinterpret_cast<uintptr_t>(displacement), r))
@@ -339,7 +384,7 @@ namespace PatternSearch {
         return result;
     }
 
-    inline std::vector<uintptr_t> ResolveFunctions(HMODULE mod, std::initializer_list<std::string_view> strings)
+    inline std::vector<uintptr_t> ResolveFunctions(const image::module* mod, std::initializer_list<std::string_view> strings)
     {
         if (strings.size() == 0)
             return {};
@@ -369,7 +414,7 @@ namespace PatternSearch {
         return out;
     }
 
-    inline uintptr_t ResolveFunction(HMODULE mod, std::initializer_list<std::string_view> strings)
+    inline uintptr_t ResolveFunction(const image::module* mod, std::initializer_list<std::string_view> strings)
     {
         auto v = ResolveFunctions(mod, strings);
         return v.size() == 1 ? v[0] : 0;

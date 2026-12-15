@@ -1,20 +1,37 @@
 // dllmain.cpp : Defines the entry point for the DLL application.
 #include "pch.h"
 #include "Enfusion.h"
+#include "LinuxSignatures.h"
 #include <mutex>
 
 void __cdecl init([[maybe_unused]] const Version version, [[maybe_unused]] const HostApi& host);
-extern "C" __declspec(dllexport) PluginInfo GPluginInfo = {
-    .init = init,
-    .priority = 999
-};
+extern "C" {
+    PLUGIN_EXPORT PluginInfo GPluginInfo = {
+        .init = init,
+        .priority = 999
+    };
+}
 
 static ScriptClassBase** g_registratorHead = nullptr;
 
 EnfScriptClass* (__fastcall* oFindClass)(EnfScriptModule* module, const char* name);
+#ifdef _WIN32
 void(__fastcall* oRegisterScriptFunc)(EnfScriptModule* module, EnfScriptClass* scriptClass, const char* name, ScriptFunc fn, int a5, bool a6);
+#else
+// The Linux build has no int parameter before the flag
+void(*oRegisterScriptFunc)(EnfScriptModule* module, EnfScriptClass* scriptClass, const char* name, ScriptFunc fn, bool a5);
+#endif
 bool(__fastcall* oIsNullHolder)(const VariableDataHolder* holder);
 void(__fastcall* oSetString)(const char* str, const ENF_Variable* variable, VariableDataHolder* holder, bool a4);
+
+static void RegisterNative(EnfScriptModule* module, EnfScriptClass* cls, const char* name, ScriptFunc fn)
+{
+#ifdef _WIN32
+    oRegisterScriptFunc(module, cls, name, fn, 0, true);
+#else
+    oRegisterScriptFunc(module, cls, name, fn, true);
+#endif
+}
 
 static EngineLogFn g_engineLog = nullptr;
 
@@ -68,12 +85,15 @@ public:
         bool hasIsLoaded = false;
         desc_->DoSetup([module, cls, &hasIsLoaded](std::string_view name, ScriptFunc fn) {
             hasIsLoaded |= name == "IsLoaded";
-            oRegisterScriptFunc(module, cls, std::string(name).c_str(), fn, 0, true);
+            RegisterNative(module, cls, std::string(name).c_str(), fn);
             }, reinterpret_cast<Intercept::ClassType*>(cls));
 
         // Base function of every class, unless the plugin brought its own
         if (!hasIsLoaded)
-            oRegisterScriptFunc(module, cls, "IsLoaded", &IsLoaded, 0, true);
+            RegisterNative(module, cls, "IsLoaded", &IsLoaded);
+
+        // The name is read from the engine's class, so a wrong layout shows here
+        Log(LogLevel::Normal, std::format("Bound native functions to script class {}", cls->name ? cls->name : "?"));
 
         return true;
     }
@@ -140,7 +160,7 @@ static std::span<void*> AsVoidSpan(const ENF_Array<T*>& array)
     return { (void**)array.data, array.size };
 }
 
-extern "C" __declspec(dllexport) const DllInterface* __cdecl ScriptLoader_GetDllInterface()
+extern "C" PLUGIN_EXPORT const DllInterface* __cdecl ScriptLoader_GetDllInterface()
 {
     GDllInterface.regClass = RegClass;
     GDllInterface.varIsNull = VarIsNull;
@@ -201,7 +221,20 @@ void __cdecl init([[maybe_unused]] const Version version, const HostApi& host)
 {
     g_engineLog = host.FormatLogMessage;
 
-    if (const auto module = pe::get_module()) {
+#ifndef _WIN32
+    if (const auto module = image::get_module()) {
+        const auto data = module->code_bytes();
+        if (data.empty())
+            return;
+
+        const auto found = ScriptLoaderLinux::Resolve(PatternSearch::ModuleRegions(module), data);
+        g_registratorHead = reinterpret_cast<ScriptClassBase**>(found.registratorHead);
+        oFindClass = reinterpret_cast<decltype(oFindClass)>(found.findClass);
+        oRegisterScriptFunc = reinterpret_cast<decltype(oRegisterScriptFunc)>(found.registerScriptFunc);
+        oIsNullHolder = reinterpret_cast<decltype(oIsNullHolder)>(found.isNullHolder);
+        oSetString = reinterpret_cast<decltype(oSetString)>(found.setString);
+#else
+    if (const auto module = image::get_module()) {
         const auto data = module->code_bytes();
         if (data.empty())
             return;
@@ -227,6 +260,7 @@ void __cdecl init([[maybe_unused]] const Version version, const HostApi& host)
 
         result = PatternSearch::FindPattern(data, "48 83 EC 38 4C 8B 15 ?? ?? ?? ?? 48 85 C9 75 ?? 49 8B 8A ?? ?? ?? ?? 49 8B 00 48 85 C0 75 ?? 49 8B 82 ?? ?? ?? ?? 49 89 00 44 88 4C 24 20 4D 8B C8 4C 8B C2 48 8B D1 48 8B 0D ?? ?? ?? ?? E8");
         oSetString = (decltype(oSetString))result;
+#endif
 
         // Without these native functions still work, but can't write any values back to script
         if (!oIsNullHolder || !oSetString)
@@ -243,6 +277,7 @@ void __cdecl init([[maybe_unused]] const Version version, const HostApi& host)
     }
 }
 
+#ifdef _WIN32
 BOOL APIENTRY DllMain( HMODULE hModule,
                        DWORD  ul_reason_for_call,
                        LPVOID lpReserved
@@ -258,4 +293,5 @@ BOOL APIENTRY DllMain( HMODULE hModule,
     }
     return TRUE;
 }
+#endif
 

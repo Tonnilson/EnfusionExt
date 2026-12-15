@@ -27,3 +27,6 @@ ipch/
 
 # vcpkg manifest installation
 /vcpkg_installed/
+
+# CMake build directories (build/<preset>)
+/build/

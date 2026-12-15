@@ -4,6 +4,18 @@
 #include <cstdint>
 #include <string_view>
 
+#ifdef _WIN32
+// Put in front of GPluginInfo and anything else the loader or other plugins look up by name.
+#define PLUGIN_EXPORT __declspec(dllexport)
+#else
+// x86-64 Linux has a single calling convention, the MSVC keywords are kept so declarations stay shared.
+#ifndef __cdecl
+#define __cdecl
+#endif
+// Build plugins with -fvisibility=hidden, only symbols marked with this are exported.
+#define PLUGIN_EXPORT __attribute__((visibility("default")))
+#endif
+
 struct Version
 {
     union
@@ -65,6 +77,7 @@ struct Version
 
 constexpr Version PLUGIN_SDK_VERSION{ 1,1,0,0 };
 
+// The HMODULE of a plugin on Windows, its dlopen handle on Linux.
 struct HINSTANCE__;
 using PluginModule = HINSTANCE__*;
 
@@ -97,16 +110,17 @@ inline void EngineLogText(EngineLogFn log, LogLevel level, int64_t category, std
     log(EngineLogLevel(level), category, "%.*s", len, msg.data());
 }
 
-// Services the host (dbgcore.dll) offers to plugins. Valid for the whole session.
+// Services the host (dbgcore.dll on Windows, EnfusionExt.so on Linux) offers to plugins. Valid for the whole session.
 struct HostApi
 {
     Version sdk_version{ PLUGIN_SDK_VERSION };
 
     /*
     * Returns a loaded plugin by its file name in the plugins folder, such as L"ScriptLoader.dll" or
-    * L"ScriptLoader", case insensitive; nullptr if no such plugin is loaded.
-    * Use this instead of GetModuleHandleW: plugins are loaded from a renamed copy, so their module
-    * name is not their file name.
+    * L"ScriptLoader", case insensitive; nullptr if no such plugin is loaded. Pass the name without
+    * its extension to find the plugin on both Windows (.dll) and Linux (.so).
+    * Use this instead of GetModuleHandleW or dlopen: plugins are loaded from a renamed copy, so their
+    * module name is not their file name.
     */
     PluginModule(__cdecl* GetPluginModule)(const wchar_t* name);
 

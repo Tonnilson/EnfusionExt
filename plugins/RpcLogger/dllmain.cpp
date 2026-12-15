@@ -3,10 +3,12 @@
 #include <shared_mutex>
 
 void __cdecl init([[maybe_unused]] const Version version, [[maybe_unused]] const HostApi& host);
-extern "C" __declspec(dllexport) PluginInfo GPluginInfo = {
-    .init = init,
-    .priority = 1
-};
+extern "C" {
+    PLUGIN_EXPORT PluginInfo GPluginInfo = {
+        .init = init,
+        .priority = 1
+    };
+}
 
 static uintptr_t g_BackendApi = 0;
 static std::filesystem::path g_configPath;
@@ -16,7 +18,7 @@ static int32_t g_GameSessionOffset = 0;
 static uint32_t g_IdManagerOffset = 0;
 
 EngineLogFn oFormatLogMessage;
-__int64(__fastcall* oRplGetRecord)(int64_t idManager, uint32_t itemId);
+int64_t(__fastcall* oRplGetRecord)(int64_t idManager, uint32_t itemId);
 BackendPlayer* (__fastcall* oFindBackendPlayer)(void* backendApi, uint32_t rplIdentity);
 
 static inline const char* SafeRpcName(void* payload)
@@ -123,6 +125,13 @@ static bool KickConnection(uint32_t identity, uint32_t kickCode)
 // rpl::Rpc vtable: +0x18 prepares the arguments, +0x20 invokes the function on the instance
 constexpr size_t kRpcVtableSlots = 6;
 constexpr size_t kRpcInvokeSlot = 4;
+#ifdef _MSC_VER
+// MSVC keeps the RTTI complete object locator in the slot in front of the vtable
+constexpr size_t kVtablePrefixSlots = 1;
+#else
+// The Itanium ABI keeps the offset to top and the type info in front of the vtable
+constexpr size_t kVtablePrefixSlots = 2;
+#endif
 
 static void __fastcall NoOpRpcInvoke(void*, void*, void*) {}
 
@@ -139,56 +148,42 @@ static void** SuppressRpcInvoke(void* payload)
     std::lock_guard<std::mutex> lk(g_blockedVtablesMutex);
     auto& copy = g_blockedVtables[original];
     if (!copy) {
-        // Keep the RTTI locator in front so the copy still identifies as the same class
-        copy = std::make_unique<void*[]>(kRpcVtableSlots + 1);
-        std::memcpy(copy.get(), original - 1, sizeof(void*) * (kRpcVtableSlots + 1));
-        copy[1 + kRpcInvokeSlot] = (void*)&NoOpRpcInvoke;
+        // Keep the RTTI data in front so the copy still identifies as the same class
+        copy = std::make_unique<void*[]>(kRpcVtableSlots + kVtablePrefixSlots);
+        std::memcpy(copy.get(), original - kVtablePrefixSlots, sizeof(void*) * (kRpcVtableSlots + kVtablePrefixSlots));
+        copy[kVtablePrefixSlots + kRpcInvokeSlot] = (void*)&NoOpRpcInvoke;
     }
 
-    *(void***)payload = copy.get() + 1;
+    *(void***)payload = copy.get() + kVtablePrefixSlots;
     return original;
 }
 
-char(__fastcall* oRplDispatchIncomingMessage)(int64_t ctx, int64_t conn, int64_t channel, RplMessage* msg);
-static char __fastcall hkRplDispatchIncomingMessage(int64_t ctx, int64_t conn, int64_t channel, RplMessage* msg)
+// Arguments are read before the RPC runs, the script function can change them while it runs.
+// The view stays valid until the next call on this thread.
+static std::string_view CaptureRpcArgs(const RpcConfig& config, const VulnerableFunction* rule, const char* func, void* payload)
 {
-    // We only really want RPCs
-    if (!msg || msg->channelHandle == 0xFFFFFFFF || msg->category != RPL_MSG_RPC)
-        return oRplDispatchIncomingMessage(ctx, conn, channel, msg);
-
-    const uint32_t connId = *(uint32_t*)(conn + 4);
-    const char* func = SafeRpcName(msg->payload);
-    const char* item = Item_LayoutNameByItemId(ctx, msg->itemId);
-
-    const auto config = g_config.load();
-    const VulnerableFunction* rule = config->FindVulnerable(func, item);
-
-    // Blocking only swaps out the invoke, skipping the dispatch would leave the channel's sequence numbers behind
-    // Arguments are read before dispatching, the script function can change them while it runs
     thread_local simdjson::builder::string_builder argsSb;
     std::string_view args;
-    if ((rule || !config->IsIgnored(func)) && RplLogger::Instance()->CanLog()) {
+    if ((rule || !config.IsIgnored(func)) && RplLogger::Instance()->CanLog()) {
         argsSb.clear();
-        RpcArgs::Append(argsSb, msg->payload, g_ScriptRpcVtable);
+        RpcArgs::Append(argsSb, payload, g_ScriptRpcVtable);
 
         if (argsSb.view().get(args) != simdjson::SUCCESS)
             args = {};
     }
+    return args;
+}
 
-    void** originalVtable = rule && rule->block ? SuppressRpcInvoke(msg->payload) : nullptr;
-    auto result = oRplDispatchIncomingMessage(ctx, conn, channel, msg);
-    if (originalVtable)
-        *(void***)msg->payload = originalVtable;
-
-    const bool blocked = originalVtable != nullptr;
-    const bool kicked = rule && rule->kick && KickConnection(connId, MakeKickCode((KickCauseGroup)rule->group, rule->reason));
-
+// Writes one received RPC to the engine log (vulnerable ones) and to our own files
+static void LogIncomingRpc(const RpcConfig& config, const VulnerableFunction* rule, uint32_t connId, const char* item, const char* func,
+    uint32_t seq, std::string_view args, bool blocked, bool kicked)
+{
     if (rule && oFormatLogMessage)
         oFormatLogMessage(EngineLogLevel(LogLevel::Warning), 1, "[RPC_LOGGER] vulnerable RPC: con=0x%08X item=%s func='%s' blocked=%u kicked=%u", connId, item, func, blocked, kicked);
 
     // Vulnerable RPCs are always logged, even if their name is also ignored
-    if (!rule && config->IsIgnored(func))
-        return result;
+    if (!rule && config.IsIgnored(func))
+        return;
 
     BackendPlayer* player = nullptr;
     if (g_BackendApi && oFindBackendPlayer && *(void**)g_BackendApi)
@@ -197,7 +192,8 @@ static char __fastcall hkRplDispatchIncomingMessage(int64_t ctx, int64_t conn, i
     auto logger = RplLogger::Instance();
 
     if (!logger || !logger->CanLog()) {
-        oFormatLogMessage(EngineLogLevel(LogLevel::Normal), 1, "[RPC_LOGGER] RPC recv: con=0x%08X item=%s seq=%u func='%s'", connId, item, msg->seqNum, func);
+        if (oFormatLogMessage)
+            oFormatLogMessage(EngineLogLevel(LogLevel::Normal), 1, "[RPC_LOGGER] RPC recv: con=0x%08X item=%s seq=%u func='%s'", connId, item, seq, func);
     }
     else {
         std::string uuid = "N/A";
@@ -223,7 +219,7 @@ static char __fastcall hkRplDispatchIncomingMessage(int64_t ctx, int64_t conn, i
         AppendField(sb, "UUID", uuid);
         AppendField(sb, "item", item);
         AppendField(sb, "func", func);
-        AppendField(sb, "seq", (uint32_t)msg->seqNum);
+        AppendField(sb, "seq", seq);
         if (!args.empty()) {
             sb.append_comma();
             sb.escape_and_append_with_quotes("args");
@@ -242,12 +238,213 @@ static char __fastcall hkRplDispatchIncomingMessage(int64_t ctx, int64_t conn, i
         if (sb.view().get(line) == simdjson::SUCCESS)
             logger->Write(rule ? LogChannel::Vulnerable_Functions : LogChannel::RPC_Incoming, line);
     }
+}
 
+char(__fastcall* oRplDispatchIncomingMessage)(int64_t ctx, int64_t conn, int64_t channel, RplMessage* msg);
+static char __fastcall hkRplDispatchIncomingMessage(int64_t ctx, int64_t conn, int64_t channel, RplMessage* msg)
+{
+    // We only really want RPCs
+    if (!msg || msg->channelHandle == 0xFFFFFFFF || msg->category != RPL_MSG_RPC)
+        return oRplDispatchIncomingMessage(ctx, conn, channel, msg);
+
+    const uint32_t connId = *(uint32_t*)(conn + 4);
+    const char* func = SafeRpcName(msg->payload);
+    const char* item = Item_LayoutNameByItemId(ctx, msg->itemId);
+
+    const auto config = g_config.load();
+    const VulnerableFunction* rule = config->FindVulnerable(func, item);
+    const std::string_view args = CaptureRpcArgs(*config, rule, func, msg->payload);
+
+    // Blocking only swaps out the invoke, skipping the dispatch would leave the channel's sequence numbers behind
+    void** originalVtable = rule && rule->block ? SuppressRpcInvoke(msg->payload) : nullptr;
+    auto result = oRplDispatchIncomingMessage(ctx, conn, channel, msg);
+    if (originalVtable)
+        *(void***)msg->payload = originalVtable;
+
+    const bool blocked = originalVtable != nullptr;
+    const bool kicked = rule && rule->kick && KickConnection(connId, MakeKickCode((KickCauseGroup)rule->group, rule->reason));
+
+    LogIncomingRpc(*config, rule, connId, item, func, msg->seqNum, args, blocked, kicked);
     return result;
 }
 
+#ifndef _WIN32
+// GCC inlines the dispatch into the receive loop (see LinuxSignatures.h). The loop hook keeps the context
+// for this thread, the sort hook points each queued RPC payload at a copy of its vtable whose invoke is
+// ours, and our invoke puts the original vtable back before logging and running the RPC.
+static RpcLoggerLinux::Addresses g_linux;
+
+void(*oReceiveLoop)(int64_t* ctx);
+void(*oSortMessages)(uint32_t count, uint8_t* messages, void* compare);
+
+thread_local int64_t* t_receiveCtx = nullptr;
+// Sequence numbers of the payloads queued in this receive pass, our invoke only gets the payload
+thread_local std::unordered_map<void*, uint16_t> t_payloadSeq;
+
+using RpcInvokeFn = void(*)(void* payload, void* instance, void* layout);
+
+struct WrappedVtable
+{
+    void** original = nullptr;
+    std::unique_ptr<void*[]> copy;
+
+    void** AddressPoint() const { return copy ? copy.get() + kVtablePrefixSlots : nullptr; }
+    RpcInvokeFn OriginalInvoke() const { return (RpcInvokeFn)original[g_linux.invokeSlot]; }
+};
+
+static WrappedVtable g_wrappedScriptRpc;
+static WrappedVtable g_wrappedNativeRpc;
+
+// Same lookup PlayerManager's kick does, which GCC inlines (see RpcLoggerLinux::ConnectionMap)
+static RplConnection* FindConnectionLinux(uint32_t identity)
+{
+    if (!g_linux.game || !g_linux.connectionMapOffset)
+        return nullptr;
+
+    const uintptr_t game = *(const uintptr_t*)g_linux.game;
+    if (!game)
+        return nullptr;
+
+    const uintptr_t session = *(const uintptr_t*)(game + g_linux.sessionOffset);
+    if (!session)
+        return nullptr;
+
+    const auto* map = (const RpcLoggerLinux::ConnectionMap*)(session + g_linux.connectionMapOffset);
+    auto* conn = (uint8_t*)map->Find(identity);
+    if (!conn || *(const uint32_t*)(conn + g_linux.connectionIdentityOffset) != identity)
+        return nullptr;
+
+    return (RplConnection*)conn;
+}
+
+static bool IsDisconnectingLinux(const RplConnection* conn)
+{
+    const auto state = (RplConnectionState)(*((const uint8_t*)conn + g_linux.connectionStateOffset) & 0x7F);
+    return state == RplConnectionState::Disconnecting || state == RplConnectionState::Severed;
+}
+
+// Kicks wait until the receive loop is done: disconnecting from inside it would change the
+// connection the loop is still walking the messages of
+thread_local std::vector<std::pair<uint32_t, uint32_t>> t_pendingKicks;
+
+static bool QueueKick(uint32_t identity, uint32_t kickCode)
+{
+    if (!oRplConnection_Disconnect)
+        return false;
+
+    const RplConnection* conn = FindConnectionLinux(identity);
+    if (!conn || IsDisconnectingLinux(conn))
+        return false;
+
+    t_pendingKicks.emplace_back(identity, kickCode);
+    return true;
+}
+
+static void RunPendingKicks()
+{
+    // Swapped out first: Disconnect logs and could in theory get here again
+    auto kicks = std::move(t_pendingKicks);
+    t_pendingKicks.clear();
+    for (const auto& [identity, kickCode] : kicks) {
+        RplConnection* conn = FindConnectionLinux(identity);
+        if (conn && !IsDisconnectingLinux(conn))
+            oRplConnection_Disconnect(conn, kickCode);
+    }
+}
+
+static void HandleInvoke(const WrappedVtable& wrapped, void* payload, void* instance, void* layout)
+{
+    // Back to the original first, so anything that looks at the payload sees the real class
+    *(void***)payload = wrapped.original;
+
+    const int64_t* ctx = t_receiveCtx;
+    const uint8_t* info = ctx ? *(const uint8_t* const*)((const uint8_t*)ctx + g_linux.invocationInfoOffset) : nullptr;
+    if (!info || !info[RpcLoggerLinux::kInfoActive])
+        return wrapped.OriginalInvoke()(payload, instance, layout);
+
+    const uint32_t connId = *(const uint32_t*)(info + RpcLoggerLinux::kInfoIdentity);
+    const char* func = SafeRpcName(payload);
+    const char* layoutName = layout ? *(const char* const*)layout : nullptr;
+    const char* item = layoutName ? layoutName : "";
+
+    uint32_t seq = 0;
+    if (const auto it = t_payloadSeq.find(payload); it != t_payloadSeq.end()) {
+        seq = it->second;
+        t_payloadSeq.erase(it);
+    }
+
+    const auto config = g_config.load();
+    const VulnerableFunction* rule = config->FindVulnerable(func, item);
+    const std::string_view args = CaptureRpcArgs(*config, rule, func, payload);
+
+    // Blocking skips only the invoke: the loop has already advanced the channel's sequence numbers
+    // and releases the payload afterwards either way
+    const bool blocked = rule && rule->block;
+    if (!blocked)
+        wrapped.OriginalInvoke()(payload, instance, layout);
+
+    const bool kicked = rule && rule->kick && QueueKick(connId, MakeKickCode((KickCauseGroup)rule->group, rule->reason));
+
+    LogIncomingRpc(*config, rule, connId, item, func, seq, args, blocked, kicked);
+}
+
+static void hkInvokeScriptRpc(void* payload, void* instance, void* layout) { HandleInvoke(g_wrappedScriptRpc, payload, instance, layout); }
+static void hkInvokeNativeRpc(void* payload, void* instance, void* layout) { HandleInvoke(g_wrappedNativeRpc, payload, instance, layout); }
+
+static void WrapVtable(WrappedVtable& wrapped, uintptr_t vtable, RpcInvokeFn invoke)
+{
+    if (!vtable)
+        return;
+
+    // Keep the RTTI data in front so the copy still identifies as the same class
+    constexpr size_t slots = 8;
+    wrapped.original = (void**)vtable;
+    wrapped.copy = std::make_unique<void*[]>(kVtablePrefixSlots + slots);
+    std::memcpy(wrapped.copy.get(), wrapped.original - kVtablePrefixSlots, sizeof(void*) * (kVtablePrefixSlots + slots));
+    wrapped.copy[kVtablePrefixSlots + g_linux.invokeSlot] = (void*)invoke;
+}
+
+static void hkReceiveLoop(int64_t* ctx)
+{
+    int64_t* const previous = t_receiveCtx;
+    t_receiveCtx = ctx;
+    oReceiveLoop(ctx);
+    t_receiveCtx = previous;
+
+    if (!previous) {
+        // Payloads that were queued but not run this pass keep our vtable and get their sequence number again next pass
+        t_payloadSeq.clear();
+        if (!t_pendingKicks.empty())
+            RunPendingKicks();
+    }
+}
+
+static void hkSortMessages(uint32_t count, uint8_t* messages, void* compare)
+{
+    oSortMessages(count, messages, compare);
+    if (!t_receiveCtx || !messages)
+        return;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto* msg = (const RplMessage*)(messages + i * sizeof(RplMessage));
+        if (msg->category != RPL_MSG_RPC || msg->channelHandle == 0xFFFFFFFF || !msg->payload)
+            continue;
+
+        void**& vtable = *(void***)msg->payload;
+        if (vtable == g_wrappedScriptRpc.original)
+            vtable = g_wrappedScriptRpc.AddressPoint();
+        else if (vtable == g_wrappedNativeRpc.original)
+            vtable = g_wrappedNativeRpc.AddressPoint();
+        else if (vtable != g_wrappedScriptRpc.AddressPoint() && vtable != g_wrappedNativeRpc.AddressPoint())
+            continue;
+
+        t_payloadSeq[msg->payload] = msg->seqNum;
+    }
+}
+#endif
+
 // The crash reporter keeps the resolved logs directory for its "logs-path:" metadata line
-static EngineString FindLogsPath(pe::module* module, gsl::span<const uint8_t> code)
+static EngineString FindLogsPath(image::module* module, gsl::span<const uint8_t> code)
 {
     // Include the terminator so longer strings with the same prefix don't match
     constexpr std::string_view str("logs-path:", sizeof("logs-path:"));
@@ -273,8 +470,8 @@ static EngineString FindLogsPath(pe::module* module, gsl::span<const uint8_t> co
     };
 }
 
-__int64(__fastcall* oDispatchRconCommand)(uintptr_t* registry, BYTE* cmdLine, __int64 ctxA, __int64 ctxB);
-static __int64 __fastcall hkDispatchRconCommand(uintptr_t* registry, BYTE* cmdLine, __int64 ctxA, __int64 ctxB)
+int64_t(__fastcall* oDispatchRconCommand)(uintptr_t* registry, uint8_t* cmdLine, int64_t ctxA, int64_t ctxB);
+static int64_t __fastcall hkDispatchRconCommand(uintptr_t* registry, uint8_t* cmdLine, int64_t ctxA, int64_t ctxB)
 {
     if (cmdLine && (strcmp((const char*)cmdLine, "#rpc-reloadconfig") == 0 || strcmp((const char*)cmdLine, "#rpc-reloadfilters") == 0)) {
         LoadConfig();
@@ -298,7 +495,7 @@ static uint32_t FindIdManagerOffset(const uint8_t* dispatch, const uint8_t* getR
     return 0;
 }
 
-static const uint8_t* FindBackendLookupSite(HMODULE module)
+static const uint8_t* FindBackendLookupSite(const image::module* module)
 {
     constexpr std::string_view message = "Trying to register connection of possibly unauthorized client.";
     constexpr size_t siteToLea = 0x14;
@@ -339,13 +536,72 @@ void __cdecl init([[maybe_unused]] const Version version, const HostApi& host)
 {
     oFormatLogMessage = host.FormatLogMessage;
 
-    if (const auto module = pe::get_module()) {
+    g_configPath = RplLogger::Instance()->GetModuleDir() / "plugins" / "RpcLogger.json";
+
+#ifndef _WIN32
+    const auto module = image::get_module();
+    if (!module)
+        return;
+
+    g_linux = RpcLoggerLinux::Resolve(PatternSearch::ModuleRegions(module));
+
+    g_ScriptRpcVtable = (void*)g_linux.scriptRpcVtable;
+    if (g_linux.backendApi && g_linux.findBackendPlayer) {
+        g_BackendApi = g_linux.backendApi;
+        oFindBackendPlayer = (decltype(oFindBackendPlayer))g_linux.findBackendPlayer;
+    }
+    if (g_linux.disconnect && g_linux.game && g_linux.connectionMapOffset)
+        oRplConnection_Disconnect = (decltype(oRplConnection_Disconnect))g_linux.disconnect;
+
+    LoadConfig();
+
+    if (g_linux.rconDispatch) {
+        hook::Transaction hooks;
+        oDispatchRconCommand = (decltype(oDispatchRconCommand))g_linux.rconDispatch;
+        if (!hooks.Attach(oDispatchRconCommand, &hkDispatchRconCommand))
+            oDispatchRconCommand = nullptr;
+    }
+
+    bool canHook = g_linux.receiveLoop && g_linux.sortMessages && g_linux.invocationInfoOffset && g_linux.invokeSlot
+        && (g_linux.scriptRpcVtable || g_linux.nativeRpcVtable);
+    if (canHook) {
+        WrapVtable(g_wrappedScriptRpc, g_linux.scriptRpcVtable, &hkInvokeScriptRpc);
+        WrapVtable(g_wrappedNativeRpc, g_linux.nativeRpcVtable, &hkInvokeNativeRpc);
+
+        hook::Transaction hooks;
+        oReceiveLoop = (decltype(oReceiveLoop))g_linux.receiveLoop;
+        oSortMessages = (decltype(oSortMessages))g_linux.sortMessages;
+        // Both or neither: the sort hook only does something while the loop hook has the context
+        if (!hooks.Attach(oReceiveLoop, &hkReceiveLoop) || !hooks.Attach(oSortMessages, &hkSortMessages)) {
+            oReceiveLoop = nullptr;
+            oSortMessages = nullptr;
+            canHook = false;
+        }
+    }
+
+    if (oFormatLogMessage) {
+        if (!canHook)
+            oFormatLogMessage(EngineLogLevel(LogLevel::Error), 1, "[RPC_LOGGER] outdated signature, incoming RPCs won't be logged or blocked");
+        if (canHook && !oRplConnection_Disconnect)
+            oFormatLogMessage(EngineLogLevel(LogLevel::Warning), 1, "[RPC_LOGGER] outdated signatures, vulnerable RPCs can't kick");
+        if (!oDispatchRconCommand)
+            oFormatLogMessage(EngineLogLevel(LogLevel::Warning), 1, "[RPC_LOGGER] couldn't find the RCON command dispatch, #rpc-reloadconfig won't work");
+        if (canHook && (!g_linux.scriptRpcVtable || !g_linux.nativeRpcVtable))
+            oFormatLogMessage(EngineLogLevel(LogLevel::Warning), 1, "[RPC_LOGGER] couldn't find the %s RPC class, those RPCs won't be logged", g_linux.scriptRpcVtable ? "native" : "script");
+        if (!g_BackendApi)
+            oFormatLogMessage(EngineLogLevel(LogLevel::Warning), 1, "[RPC_LOGGER] couldn't find the backend player lookup, player names won't be logged");
+        if (!g_linux.logsPathData)
+            oFormatLogMessage(EngineLogLevel(LogLevel::Warning), 1, "[RPC_LOGGER] couldn't find the engine logs directory, using our own");
+    }
+
+    RplLogger::Instance()->Init({ (const char* const*)g_linux.logsPathData, (const uint32_t*)g_linux.logsPathLength });
+#else
+    if (const auto module = image::get_module()) {
         const auto data = module->code_bytes();
         if (data.empty())
             return;
 
-        DetourTransactionBegin();
-        DetourUpdateThread(NtCurrentThread());
+        hook::Transaction hooks;
 
         const auto handle = module->handle();
 
@@ -365,14 +621,14 @@ void __cdecl init([[maybe_unused]] const Version version, const HostApi& host)
         result = PatternSearch::FindPattern(data, "48 89 5C 24 ?? 4C 89 4C 24 ?? 4C 89 44 24 ?? 48 89 54 24 ?? 55 56 57 41 54 41 55 41 56 41 57 48 8D 6C 24 ?? 48 81 EC ?? ?? ?? ?? 48 8B DA 4C 8B E9 48 85 D2 0F 84 ?? ?? ?? ?? 0F B6 02 84 C0 0F 84 ?? ?? ?? ?? 3C 23");
         if (result) {
             oDispatchRconCommand = module->rva_to<std::remove_pointer_t<decltype(oDispatchRconCommand)>>((uintptr_t)result - handle);
-            DetourAttach(&(PVOID&)oDispatchRconCommand, &hkDispatchRconCommand);
+            hooks.Attach(oDispatchRconCommand, &hkDispatchRconCommand);
         }
 
         funcRef = PatternSearch::ResolveFunction(module, { "Could not decode FrameCutoffBump message!" });
         if (funcRef) {
             oRplDispatchIncomingMessage = module->rva_to<std::remove_pointer_t<decltype(oRplDispatchIncomingMessage)>>(funcRef - handle);
             g_IdManagerOffset = FindIdManagerOffset(reinterpret_cast<uint8_t*>(funcRef), (const uint8_t*)oRplGetRecord);
-            DetourAttach(&(PVOID&)oRplDispatchIncomingMessage, &hkRplDispatchIncomingMessage);
+            hooks.Attach(oRplDispatchIncomingMessage, &hkRplDispatchIncomingMessage);
         }
 
         // mov rcx, [BackendApi]; call BackendApi_FindPlayer
@@ -393,7 +649,6 @@ void __cdecl init([[maybe_unused]] const Version version, const HostApi& host)
             oFindConnection = module->rva_to<std::remove_pointer_t<decltype(oFindConnection)>>(GetAddress((uintptr_t)result + 0x1A, 1, 5) - handle);
         }
 
-        g_configPath = RplLogger::Instance()->GetModuleDir((HMODULE)handle) / L"plugins/RpcLogger.json";
         LoadConfig();
 
         if (!oRplDispatchIncomingMessage && oFormatLogMessage)
@@ -407,12 +662,14 @@ void __cdecl init([[maybe_unused]] const Version version, const HostApi& host)
         if (!logsPath.data && oFormatLogMessage)
             oFormatLogMessage(EngineLogLevel(LogLevel::Warning), 1, "[RPC_LOGGER] couldn't find the engine logs directory, using our own");
 
-        RplLogger::Instance()->Init((HMODULE)handle, logsPath);
+        RplLogger::Instance()->Init(logsPath);
 
-        DetourTransactionCommit();
+        hooks.Commit();
     }
+#endif
 }
 
+#ifdef _WIN32
 BOOL APIENTRY DllMain( HMODULE hModule,
                        DWORD  ul_reason_for_call,
                        LPVOID lpReserved
@@ -423,4 +680,10 @@ BOOL APIENTRY DllMain( HMODULE hModule,
 
     return TRUE;
 }
+#else
+__attribute__((destructor)) static void RpcLoggerDetach()
+{
+    RplLogger::Instance()->Shutdown();
+}
+#endif
 

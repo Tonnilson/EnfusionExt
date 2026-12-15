@@ -35,40 +35,24 @@ public:
         return &handler;
     }
 
-    std::filesystem::path GetModuleDir(HMODULE mod)
+    // Directory of the host executable
+    std::filesystem::path GetModuleDir()
     {
-        wchar_t buffer[MAX_PATH];
-        DWORD n = GetModuleFileNameW(mod, buffer, MAX_PATH);
-        if (n == 0 || n >= MAX_PATH)
-            return {};
-        return std::filesystem::path(buffer).parent_path();
+        return platform::ExecutableDir();
     }
 
-    std::filesystem::path GetLaunchArgValue(std::wstring_view flag)
+    std::filesystem::path GetLaunchArgValue(std::string_view flag)
     {
-        int argc = 0;
-        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-        if (!argv) return {};
-
-        std::filesystem::path result;
-        for (int i = 0; i < argc - 1; ++i) {
-            if (flag == std::wstring_view(argv[i])) {
-                result = std::filesystem::path(argv[i + 1]);
-                break;
-            }
-        }
-        LocalFree(argv);
-        return result;
+        return platform::CommandLineValue(flag);
     }
 
     // Plugins initialize before the engine sets up its file system, so the files are opened on the worker
     // once the engine's logs directory is known. Until then CanLog() is false.
-    void Init(HMODULE pModule, EngineString engineLogsDir)
+    void Init(EngineString engineLogsDir)
     {
         if (running_.exchange(true))
             return;
 
-        module_ = pModule;
         engineLogsDir_ = engineLogsDir;
         worker_ = std::thread([this] { Run(); });
     }
@@ -76,10 +60,11 @@ public:
     // Local time with milliseconds, e.g. 2026-10-14T17:00:34.123
     static void Timestamp(char (&buf)[32])
     {
-        SYSTEMTIME t;
-        GetLocalTime(&t);
-        snprintf(buf, sizeof(buf), "%04u-%02u-%02uT%02u:%02u:%02u.%03u",
-            t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+        const auto now = std::chrono::system_clock::now();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
+        const std::tm t = LocalTime(std::chrono::system_clock::to_time_t(now));
+        snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03d",
+            t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, static_cast<int>(ms));
     }
 
     bool CanLog()
@@ -112,6 +97,17 @@ public:
     }
 
 private:
+    static std::tm LocalTime(std::time_t time)
+    {
+        std::tm t{};
+#ifdef _WIN32
+        localtime_s(&t, &time);
+#else
+        localtime_r(&time, &t);
+#endif
+        return t;
+    }
+
     RplLogger() {}
     ~RplLogger() { Shutdown(); }
     RplLogger(RplLogger&) = delete;
@@ -140,16 +136,17 @@ private:
         if (!running_)
             return {};
 
-        std::filesystem::path baseDir = GetLaunchArgValue(L"-profile");
+        std::filesystem::path baseDir = GetLaunchArgValue("-profile");
         if (baseDir.empty())
-            baseDir = GetModuleDir(module_);
+            baseDir = GetModuleDir();
         if (baseDir.empty())
             return {};
 
-        auto now = std::chrono::floor<std::chrono::seconds>(
-            std::chrono::system_clock::now());
-        std::chrono::zoned_time local{ std::chrono::current_zone(), now };
-        return baseDir / L"logs" / std::format(L"logs_{:%Y-%m-%d_%H-%M-%S}", local);
+        // Local time without the time zone database, which older Linux standard libraries lack
+        const std::tm t = LocalTime(std::time(nullptr));
+        char name[32];
+        std::strftime(name, sizeof(name), "logs_%Y-%m-%d_%H-%M-%S", &t);
+        return baseDir / "logs" / name;
     }
 
     bool OpenFiles()
@@ -162,9 +159,9 @@ private:
         std::filesystem::create_directories(logPath_, ec);
 
         // this is where other files can be appended.
-        static constexpr std::array<const wchar_t*, (size_t)LogChannel::Count> names = {
-            L"rpcIncomingMessages.jsonl",
-            L"vulnerableRpcs.jsonl"
+        static constexpr std::array<const char*, (size_t)LogChannel::Count> names = {
+            "rpcIncomingMessages.jsonl",
+            "vulnerableRpcs.jsonl"
         };
         for (size_t i = 0; i < names.size(); ++i) {
             files_[i].open(logPath_ / names[i], std::ios::app | std::ios::binary);
@@ -213,7 +210,6 @@ private:
         }
     }
 
-    HMODULE module_ = nullptr;
     EngineString engineLogsDir_;
     std::filesystem::path logPath_;
     std::array<std::ofstream, (size_t)LogChannel::Count> files_;

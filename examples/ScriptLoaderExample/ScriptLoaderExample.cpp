@@ -47,7 +47,9 @@ void __cdecl Initialize(const Version, const HostApi& host)
         EngineLogText(host.FormatLogMessage, LogLevel::Warning, 9, "ScriptLoaderExample: ScriptLoader is unavailable or incompatible");
 }
 
-extern "C" __declspec(dllexport) PluginInfo GPluginInfo = {
-    .init = Initialize,
-    .priority = 50,
-};
+extern "C" {
+    PLUGIN_EXPORT PluginInfo GPluginInfo = {
+        .init = Initialize,
+        .priority = 50,
+    };
+}

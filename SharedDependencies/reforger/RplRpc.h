@@ -47,12 +47,20 @@ enum class ScriptVarCategory : uint32_t
     Class = 6,      // script class or array, 16 bytes with the instance pointer first
 };
 
+// The Linux build has 8 more bytes in front of the parameters (SRpc's invoke reads them at 0x28 and 0x60)
 struct ScriptFunction
 {
+#ifdef _WIN32
     /* 0x00 */ uint8_t     _pad00[0x20];
     /* 0x20 */ ScriptVar** params;
     /* 0x28 */ uint8_t     _pad28[0x30];
     /* 0x58 */ uint8_t     paramCount;
+#else
+    /* 0x00 */ uint8_t     _pad00[0x28];
+    /* 0x28 */ ScriptVar** params;
+    /* 0x30 */ uint8_t     _pad30[0x30];
+    /* 0x60 */ uint8_t     paramCount;
+#endif
 };
 
 // One entry of RplRpcDescriptor::params, built per parameter when the RPC is registered

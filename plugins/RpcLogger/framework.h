@@ -1,28 +1,31 @@
 #pragma once
 
+#include <image.h>
+#include <platform.h>
+
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN             // Exclude rarely-used stuff from Windows headers
 // Windows Header Files
-#include <pe/module.h>
-
 #include <windows.h>
+#pragma comment( lib, "ntdll.lib" )
+#endif
+
 #include <vector>
 #include <string>
 #include <cassert>
-#include <ShlObj.h>
-#include <KnownFolders.h>
-#include <codecvt>
+#include <cctype>
+#include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <list>
 #include <map>
+#include <memory>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
-#include <wil/stl.h>
-#include <wil/win32_helpers.h>
 #include <iostream>
 #include <variant>
-#include <shellapi.h>
 #include <array>
 #include <mutex>
 #include <condition_variable>
@@ -31,9 +34,8 @@
 #include <chrono>
 #include <format>
 
-#include <detours.hpp>
+#include <hook.hpp>
 #include <pluginsdk.h>
-#include <io.h>
 #include <simdjson.h>
 #include "Logger.h"
 #include <reforger/RplConnection.h>
@@ -43,20 +45,15 @@
 #include "RpcArgs.h"
 #include "RpcConfig.h"
 #include "PatternSearch.hpp"
+#include "LinuxSignatures.h"
 
-#pragma comment( lib, "ntdll.lib" )
-
-#if defined(_MSC_VER)
-struct alignas(16) uint128_t { uint64_t lo, hi; };
-#else
-using uint128_t = unsigned __int128;
-#endif
-
+// Target of a rip-relative operand: the 32-bit displacement at AddressOfCall + index, relative to the end of the instruction
 static uintptr_t GetAddress(uintptr_t AddressOfCall, int index, int length)
 {
     if (!AddressOfCall)
         return 0;
 
-    long delta = *(long*)(AddressOfCall + index);
+    int32_t delta;
+    std::memcpy(&delta, reinterpret_cast<const void*>(AddressOfCall + index), sizeof(delta));
     return (AddressOfCall + delta + length);
 }

@@ -1,6 +1,7 @@
 // Ported from https://github.com/intercept/interceptAR (src/common/Util.ixx, commit b28a1e4).
 // Licensed under the Arma Public License Share Alike, see LICENSE.md next to this file.
-// Changes: C++ module turned into a header, ANSI WinAPI calls made explicit, #undef ERROR removed.
+// Changes: C++ module turned into a header, ANSI WinAPI calls made explicit, #undef ERROR removed,
+// the non-Windows branches implemented for Linux instead of raising SIGTRAP.
 #pragma once
 
 #include <algorithm>
@@ -20,7 +21,12 @@
 //#include <Psapi.h>
 #include <Windows.h>
 #else
+#include <dlfcn.h>
 #include <signal.h>
+#include <unistd.h>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #endif
 
 
@@ -144,7 +150,9 @@ namespace Util {
 
         return std::filesystem::path(path);
 #else
-        raise(SIGTRAP);
+        Dl_info info{};
+        if (dladdr(reinterpret_cast<void*>(&GetCurrentDLLPath), &info) && info.dli_fname)
+            return std::filesystem::path(info.dli_fname);
         return {};
 #endif
     }
@@ -157,8 +165,9 @@ namespace Util {
         MultiByteToWideChar(CP_UTF8, 0, input.data(), input.length(), result.data(), result.length());
         return result;
 #else
-        raise(SIGTRAP);
-        return {};
+        // wchar_t is UTF-32 on Linux
+        const auto u8 = std::filesystem::path(std::u8string(input.begin(), input.end()));
+        return u8.wstring();
 #endif
     }
 
@@ -170,8 +179,8 @@ namespace Util {
         WideCharToMultiByte(CP_UTF8, 0, input.data(), input.length(), result.data(), result.length(), nullptr, nullptr);
         return result;
 #else
-        raise(SIGTRAP);
-        return {};
+        const auto u8 = std::filesystem::path(std::wstring(input)).u8string();
+        return std::string(u8.begin(), u8.end());
 #endif
     }
 
@@ -180,8 +189,7 @@ namespace Util {
 #ifdef _WIN32
         return GetProcAddress(GetModuleHandleA(nullptr), name.data());
 #else
-        raise(SIGTRAP);
-        return nullptr;
+        return dlsym(RTLD_DEFAULT, name.data());
 #endif
     }
 
@@ -189,7 +197,12 @@ namespace Util {
 #ifdef _WIN32
         return ::IsDebuggerPresent();
 #else
-        raise(SIGTRAP);
+        // A tracer such as gdb shows up as a non-zero TracerPid
+        std::ifstream status("/proc/self/status");
+        for (std::string line; std::getline(status, line);) {
+            if (line.rfind("TracerPid:", 0) == 0)
+                return std::strtol(line.c_str() + 10, nullptr, 10) != 0;
+        }
         return false;
 #endif
     }
@@ -199,7 +212,8 @@ namespace Util {
         if (::IsDebuggerPresent())
             __debugbreak();
 #else
-        raise(SIGTRAP);
+        if (IsDebuggerPresent())
+            raise(SIGTRAP);
 #endif
     }
 
@@ -214,6 +228,12 @@ namespace Util {
         // We waited for attach, so break us there
         __debugbreak();
 #else
+        if (IsDebuggerPresent())
+            return;
+
+        while (!IsDebuggerPresent())
+            usleep(10 * 1000);
+
         raise(SIGTRAP);
 #endif
     }
@@ -229,6 +249,13 @@ namespace Util {
         // We waited for attach, so break us there
         __debugbreak();
 #else
+        if (IsDebuggerPresent())
+            return;
+
+        std::fprintf(stderr, "Intercept waiting for debugger, pid %d\n", static_cast<int>(getpid()));
+        while (!IsDebuggerPresent())
+            usleep(10 * 1000);
+
         raise(SIGTRAP);
 #endif
     }
@@ -239,7 +266,7 @@ namespace Util {
         OutputDebugStringA(message.data());
         OutputDebugStringA("\n");
 #else
-        raise(SIGTRAP);
+        std::fprintf(stderr, "%s\n", message.c_str());
 #endif
     }
 }; // namespace Util

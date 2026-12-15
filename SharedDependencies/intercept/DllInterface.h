@@ -1,6 +1,7 @@
 // Ported from https://github.com/intercept/interceptAR (src/common/DllInterface.ixx, commit b28a1e4).
 // Licensed under the Arma Public License Share Alike, see LICENSE.md next to this file.
-// Changes: C++ module turned into a header, the plugin entry point is replaced by Intercept::Init (see the bottom).
+// Changes: C++ module turned into a header, the plugin entry point is replaced by Intercept::Init (see the bottom),
+// ScriptLoader is looked up through dlsym on Linux.
 #pragma once
 
 #include <cstdint>
@@ -117,7 +118,7 @@ namespace Intercept {
     }
 
     /*
-    * Fetches the interface from ScriptLoader.dll and registers the script classes of this plugin.
+    * Fetches the interface from ScriptLoader (.dll or .so) and registers the script classes of this plugin.
     * The plugin loader loads every dll before it calls any init, so the priority doesn't matter.
     * Pass the HostApi your plugin's init received: the loader runs plugins from renamed copies,
     * so GetModuleHandleW(L"ScriptLoader.dll") would not find it.
@@ -125,8 +126,14 @@ namespace Intercept {
     inline bool Init(const HostApi& hostApi) {
         internal::GEngineLog = hostApi.FormatLogMessage;
 
-        const HMODULE host = hostApi.GetPluginModule ? hostApi.GetPluginModule(L"ScriptLoader.dll") : nullptr;
-        const auto getInterface = host ? reinterpret_cast<const DllInterface* (__cdecl*)()>(GetProcAddress(host, "ScriptLoader_GetDllInterface")) : nullptr;
+        // No extension, so it matches ScriptLoader.dll and ScriptLoader.so
+        const PluginModule host = hostApi.GetPluginModule ? hostApi.GetPluginModule(L"ScriptLoader") : nullptr;
+        using GetInterfaceFn = const DllInterface* (__cdecl*)();
+#ifdef _WIN32
+        const auto getInterface = host ? reinterpret_cast<GetInterfaceFn>(GetProcAddress(reinterpret_cast<HMODULE>(host), "ScriptLoader_GetDllInterface")) : nullptr;
+#else
+        const auto getInterface = host ? reinterpret_cast<GetInterfaceFn>(dlsym(host, "ScriptLoader_GetDllInterface")) : nullptr;
+#endif
         const DllInterface* hostDllInterface = getInterface ? getInterface() : nullptr;
         if (!hostDllInterface || hostDllInterface->version != DllInterface::CurrentVersion)
             return false;
