@@ -113,6 +113,8 @@ RpcLogger writes `rpcIncomingMessages.jsonl` and `vulnerableRpcs.jsonl` in the s
 
 One thing of note: Rpc_RequestSpawnItem and Rpc_RequestDeleteItem are set to only log not block/kick, in my environment (custom non-conflict scenario) these were never called by legitimate actors so for your setup log for a few days, if you don't have logs generated for those then I recommend turning on both blocking and kicking for them. These are NATIVE rpc's that are not callable via script in normal circumstances.
 
+The config can be reloaded on the fly by issuing the command #rpc-reloadconfig through RCON, in-game command might work but not tested.
+
 ## Write a plugin
 
 Include [pluginsdk.h](SharedDependencies/pluginsdk.h) and export a `GPluginInfo` with your initialization callback. The current SDK is **1.1**. The loader loads all compatible plugins before calling their initializers in descending priority order.
